@@ -1,28 +1,28 @@
-// Canal de voz estilo Discord (y cámara opcional) sobre una sola conexión WebRTC.
-// La conexión se abre al estar los dos en la sala; el micrófono arranca apagado.
+// Canal de voz estilo Discord (y cámara opcional). Cada persona se conecta
+// directamente con cada una de las demás (malla WebRTC).
+// El micrófono arranca apagado.
 const ICE = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
 
-function createVoice(socket, { localCam, remoteCam, say, onUpdate, onSpeaking }) {
-  let pc = null, session = '', pending = [], audioTx = null, videoTx = null;
+function createVoice(socket, { localCam, cams, say, onUpdate, onSpeaking }) {
+  const peers = new Map();   // id de la otra persona -> conexión
+  const volumes = new Map(); // id -> volumen elegido (0 a 2)
   let ctx = null, mic = null, cam = null, micOn = false, deaf = false, resumeMic = false, busy = false;
-  let peer = { mic: false, cam: false, deaf: false };
-  let micVolume = 1, peerVolume = 1;
-  let remoteSource = null, remoteGain = null, remoteMeter = null;
-  const speaker = new Audio();
-  speaker.autoplay = true;
+  let micVolume = 1;
   // iPhone ignora el volumen de los elementos de audio: allí se usa siempre WebAudio
   const probe = new Audio();
   probe.volume = 0.5;
   const onlyWebAudio = probe.volume !== 0.5;
 
-  const update = () => onUpdate({ micOn, deaf, camOn: Boolean(cam), peer });
-  const sendState = () => socket.emit('signal', { voice: { mic: micOn, cam: Boolean(cam), deaf } });
+  const update = () => onUpdate({ micOn, deaf, camOn: Boolean(cam),
+    peers: new Map([...peers].map(([id, p]) => [id, p.state])) });
+  const sendState = to => socket.emit('signal', { to, voice: { mic: micOn, cam: Boolean(cam), deaf } });
+  const broadcastState = () => peers.forEach((_p, id) => sendState(id));
 
   // Debe llamarse desde un toque o clic
   function unlock() {
     ctx ||= new (window.AudioContext || window.webkitAudioContext)();
     if (ctx.state === 'suspended') ctx.resume();
-    if (speaker.srcObject) speaker.play().catch(() => {});
+    peers.forEach(p => p.speaker.srcObject && p.speaker.play().catch(() => {}));
   }
   document.addEventListener('click', () => ctx && unlock());
 
@@ -40,98 +40,111 @@ function createVoice(socket, { localCam, remoteCam, say, onUpdate, onSpeaking })
     for (const v of samples) sum += ((v - 128) / 128) ** 2;
     return Math.sqrt(sum / samples.length) > 0.025;
   }
-  setInterval(() => onSpeaking(micOn && loud(mic?.meter), peer.mic && !deaf && loud(remoteMeter)), 120);
+  setInterval(() => onSpeaking(micOn && loud(mic?.meter), new Set([...peers]
+    .filter(([, p]) => p.state.mic && !deaf && loud(p.meter)).map(([id]) => id))), 120);
 
-  function applyPeerVolume() {
-    const v = deaf ? 0 : peerVolume;
+  function applyVolume(id) {
+    const p = peers.get(id);
+    if (!p) return;
+    const v = deaf ? 0 : volumes.get(id) ?? 1;
     // Hasta 100 % se usa el elemento de audio (mejor cancelación de eco); de ahí en adelante, ganancia
     const boost = onlyWebAudio || v > 1;
-    speaker.muted = boost;
-    if (!boost) speaker.volume = v;
-    if (remoteGain) remoteGain.gain.value = boost ? v : 0;
+    p.speaker.muted = boost;
+    if (!boost) p.speaker.volume = v;
+    if (p.gain) p.gain.gain.value = boost ? v : 0;
   }
 
-  function close() {
-    pc?.close();
-    pc = audioTx = videoTx = null;
-    pending = [];
-    remoteSource?.disconnect();
-    remoteGain?.disconnect();
-    remoteSource = remoteGain = remoteMeter = null;
-    speaker.srcObject = null;
-    remoteCam.srcObject = null;
-    peer = { mic: false, cam: false, deaf: false };
-    remoteCam.classList.remove('on');
+  function drop(id) {
+    const p = peers.get(id);
+    if (!p) return;
+    peers.delete(id);
+    p.pc.close();
+    p.source?.disconnect();
+    p.gain?.disconnect();
+    p.speaker.srcObject = null;
+    p.video.srcObject = null;
+    p.video.remove();
     update();
   }
+  const close = () => [...peers.keys()].forEach(drop);
 
-  function create(id) {
-    close();
-    session = id;
-    const c = pc = new RTCPeerConnection(ICE);
-    c.onicecandidate = e => e.candidate && socket.emit('signal', { id, candidate: e.candidate });
-    c.onconnectionstatechange = () => {
-      if (c.connectionState === 'failed') say('No se pudo conectar la voz (puede requerir servidor TURN)', 10000);
+  function create(id, session) {
+    drop(id);
+    const pc = new RTCPeerConnection(ICE);
+    const speaker = new Audio();
+    speaker.autoplay = true;
+    const video = document.createElement('video');
+    Object.assign(video, { autoplay: true, playsInline: true, muted: true, className: 'remoteCam' });
+    cams.prepend(video);
+    const p = { pc, session, speaker, video, pending: [], state: { mic: false, cam: false, deaf: false } };
+    peers.set(id, p);
+    pc.onicecandidate = e => e.candidate && socket.emit('signal', { to: id, id: session, candidate: e.candidate });
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') say('No se pudo conectar la voz con alguien (puede requerir servidor TURN)', 10000);
     };
-    c.ontrack = ({ track }) => {
+    pc.ontrack = ({ track }) => {
       const stream = new MediaStream([track]);
       if (track.kind === 'video') {
-        remoteCam.srcObject = stream;
-        remoteCam.play().catch(() => {});
+        video.srcObject = stream;
+        video.play().catch(() => {});
         return;
       }
       unlock();
       speaker.srcObject = stream;
-      speaker.play().catch(() => say('Toca la pantalla para escuchar a la otra persona'));
-      remoteSource = ctx.createMediaStreamSource(stream);
-      remoteMeter = meter(remoteSource);
-      remoteGain = ctx.createGain();
-      remoteSource.connect(remoteGain).connect(ctx.destination);
-      applyPeerVolume();
+      speaker.play().catch(() => say('Toca la pantalla para escuchar a los demás'));
+      p.source = ctx.createMediaStreamSource(stream);
+      p.meter = meter(p.source);
+      p.gain = ctx.createGain();
+      p.source.connect(p.gain).connect(ctx.destination);
+      applyVolume(id);
     };
-    return c;
+    return p;
   }
 
-  const attach = () => Promise.all([
-    audioTx?.sender.replaceTrack(mic?.track ?? null),
-    videoTx?.sender.replaceTrack(cam?.getVideoTracks()[0] ?? null),
-  ]);
+  const attachTo = p => Promise.all([
+    p.audioTx?.sender.replaceTrack(mic?.track ?? null),
+    p.videoTx?.sender.replaceTrack(cam?.getVideoTracks()[0] ?? null),
+  ]).catch(e => console.warn('voz', e));
+  const attach = () => Promise.all([...peers.values()].map(attachTo));
 
-  // Lo llama quien ya estaba en la sala cuando entra la otra persona
-  async function connect() {
-    const c = create(Math.random().toString(36).slice(2));
-    const id = session;
-    audioTx = c.addTransceiver('audio', { direction: 'sendrecv' });
-    videoTx = c.addTransceiver('video', { direction: 'sendrecv' });
-    await attach();
-    await c.setLocalDescription();
-    socket.emit('signal', { id, description: c.localDescription });
+  // Lo llama quien ya estaba en la sala cuando entra alguien
+  async function connect(id) {
+    const p = create(id, Math.random().toString(36).slice(2));
+    p.audioTx = p.pc.addTransceiver('audio', { direction: 'sendrecv' });
+    p.videoTx = p.pc.addTransceiver('video', { direction: 'sendrecv' });
+    update();
+    await attachTo(p);
+    await p.pc.setLocalDescription();
+    socket.emit('signal', { to: id, id: p.session, description: p.pc.localDescription });
   }
 
-  socket.on('signal', async ({ id, description, candidate, voice } = {}) => {
+  socket.on('signal', async ({ from, id, description, candidate, voice } = {}) => {
     try {
+      let p = peers.get(from);
       if (voice) {
-        peer = { mic: !!voice.mic, cam: !!voice.cam, deaf: !!voice.deaf };
-        remoteCam.classList.toggle('on', peer.cam);
+        if (!p) return;
+        p.state = { mic: !!voice.mic, cam: !!voice.cam, deaf: !!voice.deaf };
+        p.video.classList.toggle('on', p.state.cam);
         return update();
       }
       if (description?.type === 'offer') {
-        const c = create(id);
-        await c.setRemoteDescription(description);
-        for (const t of c.getTransceivers()) {
+        p = create(from, id);
+        await p.pc.setRemoteDescription(description);
+        for (const t of p.pc.getTransceivers()) {
           t.direction = 'sendrecv';
-          if (t.receiver.track.kind === 'audio') audioTx = t; else videoTx = t;
+          if (t.receiver.track.kind === 'audio') p.audioTx = t; else p.videoTx = t;
         }
-        await attach();
-        await c.setLocalDescription();
-        socket.emit('signal', { id, description: c.localDescription });
-        sendState();
-      } else if (id !== session || !pc) return;
+        await attachTo(p);
+        await p.pc.setLocalDescription();
+        socket.emit('signal', { to: from, id, description: p.pc.localDescription });
+        sendState(from);
+        update();
+      } else if (!p || id !== p.session) return;
       else if (description) {
-        await pc.setRemoteDescription(description);
-        sendState();
-      } else if (candidate) pending.push(candidate);
-      if (pc?.remoteDescription) for (const c of pending.splice(0)) await pc.addIceCandidate(c);
+        await p.pc.setRemoteDescription(description);
+        sendState(from);
+      } else if (candidate) p.pending.push(candidate);
+      if (p.pc.remoteDescription) for (const c of p.pending.splice(0)) await p.pc.addIceCandidate(c);
     } catch (e) { console.warn('voz', e); }
   });
 
@@ -167,8 +180,8 @@ function createVoice(socket, { localCam, remoteCam, say, onUpdate, onSpeaking })
       busy = false;
     }
     await attach();
-    applyPeerVolume();
-    sendState();
+    peers.forEach((_p, id) => applyVolume(id));
+    broadcastState();
     update();
   }
 
@@ -177,8 +190,8 @@ function createVoice(socket, { localCam, remoteCam, say, onUpdate, onSpeaking })
     const next = !deaf;
     if (next) { resumeMic = micOn; await setMic(false); }
     deaf = next;
-    applyPeerVolume();
-    sendState();
+    peers.forEach((_p, id) => applyVolume(id));
+    broadcastState();
     update();
     if (!next && resumeMic) await setMic(true);
   }
@@ -195,14 +208,14 @@ function createVoice(socket, { localCam, remoteCam, say, onUpdate, onSpeaking })
     localCam.srcObject = cam;
     localCam.classList.toggle('on', Boolean(cam));
     await attach();
-    sendState();
+    broadcastState();
     update();
   }
 
   return {
-    unlock, connect, close, toggleDeaf, toggleCam,
+    unlock, connect, drop, close, toggleDeaf, toggleCam,
     toggleMic: () => setMic(!micOn),
     setMicVolume: v => { micVolume = v; if (mic) mic.gain.gain.value = v; },
-    setPeerVolume: v => { peerVolume = v; unlock(); applyPeerVolume(); },
+    setPeerVolume: (id, v) => { volumes.set(id, v); applyVolume(id); },
   };
 }

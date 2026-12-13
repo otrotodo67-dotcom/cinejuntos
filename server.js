@@ -5,7 +5,8 @@ const express = require('express');
 const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 3000;
-const MAX_PEOPLE = 2;
+// La voz y la pantalla van directo entre personas, por eso el tope es moderado
+const MAX_PEOPLE = Math.min(8, Math.max(2, Number(process.env.MAX_PEOPLE) || 6));
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 1e5 });
@@ -32,7 +33,7 @@ const currentPos = r =>
   running(r) ? r.position + Math.max(0, Date.now() - r.at) / 1000 : r.position;
 
 // Congela la posición actual, aplica el cambio y vuelve a arrancar el reloj
-// con un pequeño margen para que la orden alcance a llegar a las dos personas.
+// con un pequeño margen para que la orden alcance a llegar a todas las personas.
 function change(r, fn) {
   r.position = currentPos(r);
   fn();
@@ -70,7 +71,7 @@ io.on('connection', socket => {
     const id = clean(data?.room, 24).toLowerCase().replace(/[^a-z0-9-]/g, '');
     if (id.length < 4) return ack({ error: 'El código de sala no es válido.' });
     const r = rooms.get(id) || newRoom();
-    if (r.people.size >= MAX_PEOPLE) return ack({ error: 'La sala ya tiene dos personas.' });
+    if (r.people.size >= MAX_PEOPLE) return ack({ error: `La sala está llena (máximo ${MAX_PEOPLE} personas).` });
     rooms.set(id, r);
     clearTimeout(r.expiry);
     roomId = id;
@@ -83,13 +84,13 @@ io.on('connection', socket => {
     socket.to(id).emit('notice', `${name} entró a la sala`);
     publish(id);
     // Quien ya estaba inicia la conexión de voz
-    socket.to(id).emit('peer-joined');
+    socket.to(id).emit('peer-joined', socket.id);
   });
 
   socket.on('source', data => {
     const r = room(), source = validSource(data);
     if (!r || !source) return;
-    r.source = source;
+    r.source = source.type === 'screen' ? { ...source, sharer: socket.id } : source;
     r.sharer = source.type === 'screen' ? socket.id : null;
     r.playing = false;
     r.position = 0;
@@ -119,7 +120,7 @@ io.on('connection', socket => {
     publish(roomId);
   });
 
-  // Si a alguien se le traba el video, los dos esperan
+  // Si a alguien se le traba el video, todos esperan
   socket.on('buffering', on => {
     const r = room();
     if (!r || Boolean(on) === r.waiting.has(socket.id)) return;
@@ -148,23 +149,28 @@ io.on('connection', socket => {
     io.to(roomId).emit('reaction', emoji);
   });
 
-  // Señalización de la llamada (el audio y video viajan directo entre ustedes)
-  socket.on('signal', data => room() && socket.to(roomId).emit('signal', data));
-
-  socket.on('screen-signal', data => room() && socket.to(roomId).emit('screen-signal', data));
+  // Señalización de voz y pantalla: se entrega solo a la persona indicada
+  for (const event of ['signal', 'screen-signal']) {
+    socket.on(event, data => {
+      if (!room()?.people.has(data?.to)) return;
+      const { to, ...rest } = data;
+      io.to(to).emit(event, { ...rest, from: socket.id });
+    });
+  }
 
   socket.on('disconnect', () => {
     const r = room();
     if (!r) return;
     change(r, () => {
-      r.playing = false;
+      // Con dos o más personas todavía viendo, la película sigue
+      if (r.people.size <= 2) r.playing = false;
       clearTimeout(r.waiting.get(socket.id));
       r.waiting.delete(socket.id);
     });
     r.people.delete(socket.id);
     if (r.sharer === socket.id) r.source = r.sharer = null;
     socket.to(roomId).emit('notice', `${name} salió de la sala`);
-    socket.to(roomId).emit('peer-left');
+    socket.to(roomId).emit('peer-left', socket.id);
     publish(roomId);
     if (r.people.size === 0) {
       const id = roomId;
@@ -179,4 +185,4 @@ server.on('error', e => {
   console.error('Cierra la otra ventana negra y vuelve a ejecutar: npm start\n');
   process.exit(1);
 });
-server.listen(PORT, () => console.log(`Veamos Juntos v5 en http://localhost:${PORT}\nCarpeta: ${__dirname}`));
+server.listen(PORT, () => console.log(`Veamos Juntos v6 en http://localhost:${PORT}\nCarpeta: ${__dirname}`));

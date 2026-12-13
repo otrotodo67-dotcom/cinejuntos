@@ -1,66 +1,83 @@
-// Compartir pantalla: una sola vía (quien comparte ofrece, la otra persona responde).
+// Compartir pantalla: quien comparte envía a cada persona; las demás solo reciben.
 function createScreenShare(socket, { view, onEnded, onBlocked, say }) {
-  let pc = null, stream = null, session = '', pending = [];
+  const viewers = new Map(); // para quien comparte: id -> conexión
+  let watching = null;       // para quien mira: conexión con quien comparte
+  let stream = null;
 
-  function close() {
-    pc?.close();
-    pc = null;
-    pending = [];
+  const newSession = () => Math.random().toString(36).slice(2);
+
+  function connect(to, session) {
+    const pc = new RTCPeerConnection(ICE);
+    pc.onicecandidate = e => e.candidate && socket.emit('screen-signal', { to, id: session, candidate: e.candidate });
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'failed') say('No se pudo conectar la pantalla (puede requerir servidor TURN)', 10000);
+    };
+    return { pc, session, pending: [] };
+  }
+
+  function closeView() {
+    watching?.pc.close();
+    watching = null;
     view.srcObject = null;
   }
 
-  function connect(id) {
-    close();
-    session = id;
-    const c = pc = new RTCPeerConnection(ICE);
-    c.onicecandidate = e => e.candidate && socket.emit('screen-signal', { id, candidate: e.candidate });
-    c.onconnectionstatechange = () => {
-      if (c.connectionState === 'failed') say('No se pudo conectar la pantalla (puede requerir servidor TURN)', 10000);
-    };
-    return c;
+  // Cuantas más personas miran, menos bitrate para cada una (la subida se reparte)
+  function balance() {
+    const max = Math.min(4_000_000, Math.round(8_000_000 / Math.max(1, viewers.size)));
+    for (const { pc } of viewers.values()) {
+      for (const sender of pc.getSenders()) {
+        if (sender.track?.kind !== 'video') continue;
+        const p = sender.getParameters();
+        p.encodings = p.encodings?.length ? p.encodings : [{}];
+        p.encodings[0].maxBitrate = max;
+        sender.setParameters(p).catch(() => {});
+      }
+    }
   }
 
-  // Quien comparte: (re)envía la oferta a la otra persona
-  async function offer() {
+  function drop(id) {
+    viewers.get(id)?.pc.close();
+    if (viewers.delete(id)) balance();
+  }
+
+  async function offer(to) {
     if (!stream) return;
-    const c = connect(Math.random().toString(36).slice(2));
-    const id = session;
-    for (const track of stream.getTracks()) {
-      const sender = c.addTrack(track, stream);
-      if (track.kind !== 'video') continue;
-      const p = sender.getParameters();
-      p.encodings = p.encodings?.length ? p.encodings : [{}];
-      p.encodings[0].maxBitrate = 4_000_000;
-      sender.setParameters(p).catch(() => {});
-    }
-    await c.setLocalDescription();
-    socket.emit('screen-signal', { id, description: c.localDescription });
+    viewers.get(to)?.pc.close();
+    const v = connect(to, newSession());
+    viewers.set(to, v);
+    for (const track of stream.getTracks()) v.pc.addTrack(track, stream);
+    balance();
+    await v.pc.setLocalDescription();
+    socket.emit('screen-signal', { to, id: v.session, description: v.pc.localDescription });
   }
 
   // Sonido de película: estéreo y más bitrate que el de una llamada
   const stereo = sdp => sdp.replace(/(a=fmtp:\d+ .*useinbandfec=1)/g, '$1;stereo=1;maxaveragebitrate=128000');
 
-  socket.on('screen-signal', async ({ id, description, candidate } = {}) => {
+  socket.on('screen-signal', async ({ from, id, description, candidate } = {}) => {
     try {
+      let link;
       if (description?.type === 'offer') {
-        const c = connect(id);
+        closeView();
+        link = watching = connect(from, id);
         const media = new MediaStream();
-        c.ontrack = e => {
+        link.pc.ontrack = e => {
           media.addTrack(e.track);
           if (view.srcObject !== media) view.srcObject = media;
-          view.play().catch(e => { if (e.name === 'NotAllowedError') onBlocked(); });
+          view.play().catch(err => { if (err.name === 'NotAllowedError') onBlocked(); });
         };
-        await c.setRemoteDescription(description);
-        const answer = await c.createAnswer();
-        await c.setLocalDescription({ type: 'answer', sdp: stereo(answer.sdp) });
-        socket.emit('screen-signal', { id, description: c.localDescription });
-      } else if (id === session && pc) {
-        if (description) {
-          await pc.setRemoteDescription(description);
-        } else if (candidate && pc.remoteDescription) await pc.addIceCandidate(candidate);
-        else if (candidate) pending.push(candidate);
+        await link.pc.setRemoteDescription(description);
+        const answer = await link.pc.createAnswer();
+        await link.pc.setLocalDescription({ type: 'answer', sdp: stereo(answer.sdp) });
+        socket.emit('screen-signal', { to: from, id, description: link.pc.localDescription });
+      } else {
+        link = viewers.get(from)?.session === id ? viewers.get(from)
+          : watching?.session === id ? watching : null;
+        if (!link) return;
+        if (description) await link.pc.setRemoteDescription(description);
+        else if (candidate) link.pending.push(candidate);
       }
-      if (pc?.remoteDescription) for (const c of pending.splice(0)) await pc.addIceCandidate(c);
+      if (link.pc.remoteDescription) for (const c of link.pending.splice(0)) await link.pc.addIceCandidate(c);
     } catch (e) { console.warn('pantalla', e); }
   });
 
@@ -88,15 +105,16 @@ function createScreenShare(socket, { view, onEnded, onBlocked, say }) {
     return true;
   }
 
-  function stop() {
+  // Deja de enviar mi pantalla
+  function stopSending() {
     stream?.getTracks().forEach(t => t.stop());
     stream = null;
-    close();
+    for (const id of [...viewers.keys()]) drop(id);
   }
 
   return {
-    capture, offer, stop, disconnectPeer: close,
+    capture, offer, drop, stopSending, closeView,
+    stop: () => { stopSending(); closeView(); },
     sharing: () => Boolean(stream),
-    connected: () => Boolean(pc),
   };
 }

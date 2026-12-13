@@ -6,13 +6,15 @@ let me = null, state = null, player = null, hls = null;
 let loadedKey = '', fileURL = null, offset = 0, people = [];
 let buffering = false, bufferTimer = null, stuckSince = 0, dragging = false;
 let toast = '', toastTimer = null, wakeLock = null;
+const cards = new Map(); // tarjetas de voz de las demás personas
+let voiceState = { micOn: false, deaf: false, camOn: false, peers: new Map() };
 
 const voice = createVoice(socket, {
-  localCam: $('localCam'), remoteCam: $('remoteCam'), say,
+  localCam: $('localCam'), cams: $('cams'), say,
   onUpdate: renderVoice,
-  onSpeaking: (self, other) => {
+  onSpeaking: (self, others) => {
     $('selfCard').classList.toggle('speaking', self);
-    $('peerCard').classList.toggle('speaking', other);
+    for (const [id, card] of cards) card.classList.toggle('speaking', others.has(id));
   },
 });
 
@@ -152,7 +154,7 @@ function unload() {
   stopBuffering();
 }
 
-const keyOf = s => s ? `${s.type}|${s.value}|${s.title}` : '';
+const keyOf = s => s ? `${s.type}|${s.value}|${s.title}|${s.sharer || ''}` : '';
 
 function load(source) {
   const key = keyOf(source);
@@ -160,7 +162,9 @@ function load(source) {
   unload();
   loadedKey = key;
   const type = source?.type;
+  // Si el video cambió o ahora comparte otra persona, dejo de enviar o de mirar
   if (type !== 'screen') screenShare.stop();
+  else if (source.sharer !== socket.id) screenShare.stopSending();
   $('screenView').hidden = type !== 'screen' || screenShare.sharing();
   $('controls').classList.toggle('live', type === 'screen');
   $('share').textContent = screenShare.sharing() ? 'Dejar de compartir' : 'Compartir pantalla';
@@ -338,7 +342,7 @@ function render() {
   $('seek').max = Number.isFinite(duration) ? duration : 0;
   if (!dragging) $('seek').value = t;
   let text = toast;
-  if (!text && state.waiting.length) text = `Esperando a ${state.waiting.join(' y ')}…`;
+  if (!text && state.waiting.length) text = `Esperando a ${state.waiting.join(', ')}…`;
   if (!text && player?.kind === 'youtube' && stuckSince && Date.now() - stuckSince > 2500)
     text = 'Toca el video para empezar';
   $('status').textContent = text;
@@ -377,12 +381,12 @@ $('file').onchange = e => {
   const f = e.target.files[0];
   e.target.value = '';
   if (!f) return;
-  // Si la otra persona ya propuso un archivo y aún no tengo el mío, este es mi copia
+  // Si alguien ya propuso un archivo y aún no tengo el mío, este es mi copia
   const joiningTheirs = state?.source?.type === 'file' && player !== html5;
   const source = joiningTheirs ? state.source
     : { type: 'file', value: String(f.size), title: f.name.slice(0, 120) };
   if (joiningTheirs && String(f.size) !== source.value)
-    say('Ojo: tu archivo no es idéntico al de la otra persona y puede quedar desfasado', 8000);
+    say('Ojo: tu archivo no es idéntico al que propusieron y puede quedar desfasado', 8000);
   load(source);
   unload();
   if (fileURL) URL.revokeObjectURL(fileURL);
@@ -396,16 +400,16 @@ $('file').onchange = e => {
 /* ---------- Compartir pantalla ---------- */
 function stopSharing() {
   if (!screenShare.sharing()) return;
-  screenShare.stop();
+  screenShare.stopSending();
   $('share').textContent = 'Compartir pantalla';
   socket.emit('screen-stop');
 }
 $('share').onclick = async () => {
   if (screenShare.sharing()) return stopSharing();
-  if (people.length < 2) return say('Espera a que entre la otra persona');
+  if (people.length < 2) return say('Espera a que entre alguien más');
   if (!await screenShare.capture()) return;
   socket.emit('source', { type: 'screen', value: String(Date.now()), title: 'Pantalla compartida' });
-  screenShare.offer();
+  for (const p of people) if (p.id !== socket.id) screenShare.offer(p.id);
 };
 
 /* ---------- Comodidades ---------- */
@@ -456,16 +460,20 @@ socket.on('chat', m => {
 socket.on('notice', text => addMessage(text, null, 'notice'));
 socket.on('people', list => {
   people = list;
-  $('people').textContent = list.length < 2 ? 'Esperando a la otra persona…' : list.map(p => p.name).join(' y ');
-  const other = list.find(p => p.id !== socket.id);
-  fillCard('selfCard', `${me.name} (tú)`, me.name);
-  $('peerCard').hidden = !other;
-  if (other) fillCard('peerCard', other.name, other.name);
-  // Si la otra persona volvió a entrar, le reenviamos la pantalla
-  if (list.length === 2 && screenShare.sharing() && !screenShare.connected()) screenShare.offer();
+  $('people').textContent = list.length < 2 ? 'Esperando a los demás…'
+    : list.length === 2 ? list.map(p => p.name).join(' y ') : `${list.length} en la sala`;
+  $('people').title = list.map(p => p.name).join(', ');
+  fillCard($('selfCard'), `${me.name} (tú)`, me.name);
+  const others = new Map(list.filter(p => p.id !== socket.id).map(p => [p.id, p.name]));
+  for (const [id, card] of cards) if (!others.has(id)) { card.remove(); cards.delete(id); }
+  for (const [id, name] of others) if (!cards.has(id)) addCard(id, name);
+  renderVoice(voiceState);
 });
-socket.on('peer-joined', () => voice.connect());
-socket.on('peer-left', () => { voice.close(); screenShare.disconnectPeer(); });
+socket.on('peer-joined', id => {
+  voice.connect(id);
+  screenShare.offer(id); // solo hace algo si estoy compartiendo
+});
+socket.on('peer-left', id => { voice.drop(id); screenShare.drop(id); });
 $('chatForm').onsubmit = e => {
   e.preventDefault();
   if ($('msg').value.trim()) socket.emit('chat', $('msg').value);
@@ -473,14 +481,36 @@ $('chatForm').onsubmit = e => {
 };
 
 /* ---------- Chat de voz ---------- */
-function fillCard(id, label, name) {
-  $(id).querySelector('.who').textContent = label;
-  $(id).querySelector('.avatar').textContent = name.charAt(0).toUpperCase();
+function fillCard(card, label, name) {
+  card.querySelector('.who').textContent = label;
+  card.querySelector('.avatar').textContent = name.charAt(0).toUpperCase();
+}
+function addCard(id, name) {
+  const card = document.createElement('div');
+  card.className = 'person';
+  card.innerHTML = `<span class="avatar"></span>
+    <div><span class="who"></span><small class="status"></small></div>
+    <label>Volumen de su voz <output></output><input type="range" min="0" max="2" step="0.05"></label>`;
+  fillCard(card, name, name);
+  const input = card.querySelector('input'), output = card.querySelector('output');
+  // El volumen se recuerda por el nombre de la persona
+  input.value = stored(`voz:${name}`, 1);
+  const apply = () => {
+    output.textContent = `${Math.round(input.value * 100)} %`;
+    voice.setPeerVolume(id, Number(input.value));
+  };
+  input.oninput = () => { store(`voz:${name}`, input.value); apply(); };
+  apply();
+  cards.set(id, card);
+  $('peerList').append(card);
 }
 const status = ({ mic, deaf }) => deaf ? '🔕 Ensordecido' : mic ? '🎤 Micrófono activo' : '🔇 Silenciado';
-function renderVoice({ micOn, deaf, camOn, peer }) {
+function renderVoice(next) {
+  voiceState = next;
+  const { micOn, deaf, camOn, peers } = next;
   $('selfCard').querySelector('.status').textContent = status({ mic: micOn, deaf });
-  $('peerCard').querySelector('.status').textContent = status(peer);
+  for (const [id, card] of cards)
+    card.querySelector('.status').textContent = status(peers.get(id) || {});
   $('micBtn').textContent = micOn ? '🎤 Silenciar' : '🔇 Activar micrófono';
   $('mic').textContent = micOn ? '🎤' : '🔇';
   for (const b of document.querySelectorAll('.micToggle')) b.classList.toggle('off', !micOn);
@@ -490,16 +520,15 @@ function renderVoice({ micOn, deaf, camOn, peer }) {
 for (const button of document.querySelectorAll('.micToggle')) button.onclick = () => voice.toggleMic();
 $('deafBtn').onclick = () => voice.toggleDeaf();
 $('camBtn').onclick = () => voice.toggleCam();
-for (const [id, key, set] of [['micVolume', 'vozMia', voice.setMicVolume], ['peerVolume', 'vozOtra', voice.setPeerVolume]]) {
-  const input = $(id), output = input.parentElement.querySelector('output');
-  const show = () => { output.textContent = `${Math.round(input.value * 100)} %`; };
-  input.value = stored(key, 1);
-  show();
-  if (key === 'vozMia') set(Number(input.value));
-  input.oninput = () => { show(); store(key, input.value); set(Number(input.value)); };
-  if (key === 'vozOtra') $('joinForm').addEventListener('submit', () => set(Number(input.value)));
-}
-renderVoice({ micOn: false, deaf: false, camOn: false, peer: { mic: false, deaf: false } });
+const micInput = $('micVolume');
+const showMic = () => {
+  micInput.parentElement.querySelector('output').textContent = `${Math.round(micInput.value * 100)} %`;
+  voice.setMicVolume(Number(micInput.value));
+};
+micInput.value = stored('vozMia', 1);
+micInput.oninput = () => { store('vozMia', micInput.value); showMic(); };
+showMic();
+renderVoice(voiceState);
 
 async function copy(text, done) {
   try { await navigator.clipboard.writeText(text); }
@@ -517,3 +546,5 @@ async function copy(text, done) {
 }
 $('copyCode').onclick = () => copy(me.room, 'Código copiado');
 $('invite').onclick = () => copy(location.href, 'Enlace copiado');
+// Al cargar de nuevo la portada se cierran micrófono, cámara, pantalla y conexión
+$('leave').onclick = () => { if (confirm('¿Salir de la sala?')) location.assign(location.pathname); };

@@ -15,8 +15,8 @@
 <section id="lobby">
   <form id="joinForm" class="card">
     <h1>Veamos Juntos</h1>
-    <p>Versión 5</p>
-    <p>Dos ciudades, una misma función.</p>
+    <p>Versión 6</p>
+    <p>Varias ciudades, una misma función.</p>
     <label>Tu nombre<input id="name" maxlength="24" required autocomplete="given-name"></label>
     <label>Código de sala<input id="room" maxlength="24" minlength="4" required autocapitalize="off" autocomplete="off"></label>
     <button class="primary">Entrar a la sala</button>
@@ -26,10 +26,11 @@
 
 <main id="app" hidden>
   <header>
-    <strong>Veamos Juntos <small>v5</small></strong>
+    <strong>Veamos Juntos <small>v6</small></strong>
     <span id="people"></span>
     <button id="copyCode" title="Copiar código de sala">Código: <b id="code"></b> ⧉</button>
     <button id="invite">Copiar invitación</button>
+    <button id="leave">Salir</button>
   </header>
 
   <div id="watch">
@@ -69,7 +70,6 @@
 
   <aside>
     <div id="cams">
-      <video id="remoteCam" autoplay playsinline></video>
       <video id="localCam" autoplay playsinline muted></video>
     </div>
     <section id="voicePanel">
@@ -80,12 +80,7 @@
         <label>Volumen de tu micrófono <output></output>
           <input id="micVolume" type="range" min="0" max="2" step="0.05" value="1"></label>
       </div>
-      <div class="person" id="peerCard" hidden>
-        <span class="avatar"></span>
-        <div><span class="who"></span><small class="status"></small></div>
-        <label>Volumen de su voz <output></output>
-          <input id="peerVolume" type="range" min="0" max="2" step="0.05" value="1"></label>
-      </div>
+      <div id="peerList"></div>
       <div class="row">
         <button id="micBtn" class="micToggle"></button>
         <button id="deafBtn"></button>

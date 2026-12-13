@@ -39,8 +39,8 @@ funciona en Chrome y Edge.
 El volumen de la película es independiente del de la voz. El botón CC activa o desactiva
 los subtítulos de YouTube y los que traiga una transmisión (no los que vienen pegados en la imagen).
 
-## Si la voz o la pantalla no conectan (servidor TURN)
-En algunas redes, sobre todo de datos móviles, la conexión directa falla. Contrata o crea un
+## Si la voz, el video o la pantalla no conectan (servidor TURN)
+Entre redes distintas la conexión directa a menudo falla. Crea una cuenta en un
 servicio TURN y define estas variables de entorno en el servidor (en Render: Environment):
 `TURN_URL` (por ejemplo `turn:tu-servidor:3478`), `TURN_USER` y `TURN_PASS`.
 Quien entre a una sala recibe esas credenciales, así que usa unas que puedas cambiar.

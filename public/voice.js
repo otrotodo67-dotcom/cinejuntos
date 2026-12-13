@@ -14,7 +14,7 @@ function createVoice(socket, { localCam, cams, say, onUpdate, onSpeaking }) {
   const onlyWebAudio = probe.volume !== 0.5;
 
   const update = () => onUpdate({ micOn, deaf, camOn: Boolean(cam),
-    peers: new Map([...peers].map(([id, p]) => [id, p.state])) });
+    peers: new Map([...peers].map(([id, p]) => [id, { ...p.state, link: p.pc.connectionState }])) });
   const sendState = to => socket.emit('signal', { to, voice: { mic: micOn, cam: Boolean(cam), deaf } });
   const broadcastState = () => peers.forEach((_p, id) => sendState(id));
 
@@ -80,7 +80,8 @@ function createVoice(socket, { localCam, cams, say, onUpdate, onSpeaking }) {
     peers.set(id, p);
     pc.onicecandidate = e => e.candidate && socket.emit('signal', { to: id, id: session, candidate: e.candidate });
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed') say('No se pudo conectar la voz con alguien (puede requerir servidor TURN)', 10000);
+      if (pc.connectionState === 'failed') say('No hay conexión de voz y video. Falta o falla el servidor TURN.', 15000);
+      update();
     };
     pc.ontrack = ({ track }) => {
       const stream = new MediaStream([track]);

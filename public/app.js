@@ -510,7 +510,13 @@ function renderVoice(next) {
   const { micOn, deaf, camOn, peers } = next;
   $('selfCard').querySelector('.status').textContent = status({ mic: micOn, deaf });
   for (const [id, card] of cards)
-    card.querySelector('.status').textContent = status(peers.get(id) || {});
+    {
+    const peer = peers.get(id) || {};
+    // Mientras no haya conexión directa no llega audio ni video, aunque el micrófono figure activo
+    card.querySelector('.status').textContent = peer.link === 'connected' ? status(peer)
+      : ['failed', 'disconnected'].includes(peer.link) ? '⚠️ Sin conexión de voz y video'
+      : '⏳ Conectando voz…';
+  }
   $('micBtn').textContent = micOn ? '🎤 Silenciar' : '🔇 Activar micrófono';
   $('mic').textContent = micOn ? '🎤' : '🔇';
   for (const b of document.querySelectorAll('.micToggle')) b.classList.toggle('off', !micOn);

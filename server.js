@@ -17,8 +17,14 @@ app.get('/vendor/hls.js', (_req, res) =>
 
 // STUN gratis por defecto. Con TURN_URL, TURN_USER y TURN_PASS se agrega un retransmisor
 const ICE = [{ urls: 'stun:stun.l.google.com:19302' }];
-if (process.env.TURN_URL) ICE.push({ urls: process.env.TURN_URL.split(','),
-  username: process.env.TURN_USER, credential: process.env.TURN_PASS });
+// Se toleran espacios, comillas y direcciones pegadas sin "turn:", que romperían la conexión
+const env = key => (process.env[key] || '').trim().replace(/^["']|["']$/g, '');
+const TURN = env('TURN_URL').split(',').map(u => u.trim()).filter(Boolean)
+  .map(u => /^turns?:/i.test(u) ? u : `turn:${u}`)
+  // Algunas redes bloquean UDP: se ofrece también TCP
+  .flatMap(u => u.includes('?') || /^turns:/i.test(u) ? [u] : [u, `${u}?transport=tcp`]);
+const HAS_TURN = Boolean(TURN.length && env('TURN_USER') && env('TURN_PASS'));
+if (HAS_TURN) ICE.push({ urls: TURN, username: env('TURN_USER'), credential: env('TURN_PASS') });
 const REACTIONS = ['😂', '😮', '😢', '😍', '👏', '🍿'];
 
 const rooms = new Map();
@@ -185,4 +191,4 @@ server.on('error', e => {
   console.error('Cierra la otra ventana negra y vuelve a ejecutar: npm start\n');
   process.exit(1);
 });
-server.listen(PORT, () => console.log(`Veamos Juntos v6 en http://localhost:${PORT}\nCarpeta: ${__dirname}`));
+server.listen(PORT, () => console.log(`Veamos Juntos v7 en http://localhost:${PORT}\nCarpeta: ${__dirname}\nRetransmisor TURN: ${HAS_TURN ? 'configurado' : 'NO configurado (voz y video pueden fallar entre redes distintas)'}`));
